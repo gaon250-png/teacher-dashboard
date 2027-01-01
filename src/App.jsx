@@ -208,6 +208,10 @@ export default function App() {
   const [newTaskText, setNewTaskText] = useState('');
 
   // NEIS Live State
+  const [neisMonth, setNeisMonth] = useState(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  });
   const [neisEvents, setNeisEvents] = useState(INITIAL_NEIS_FALLBACK);
   const [neisLoading, setNeisLoading] = useState(false);
   const [neisStatus, setNeisStatus] = useState('sample'); // 'live' | 'sample' | 'error'
@@ -372,10 +376,15 @@ export default function App() {
   useEffect(() => { saveToFirestore({ tasks }); }, [tasks, saveToFirestore]);
   useEffect(() => { saveToFirestore({ pinCode }); }, [pinCode, saveToFirestore]);
 
-  // Fetch NEIS Open API for 시흥가온중학교 (J10)
-  const fetchNeisDecember = useCallback(async () => {
+  // Fetch NEIS Open API for 시흥가온중학교 (J10) by selected month
+  const fetchNeisSchedule = useCallback(async (targetYm = neisMonth) => {
     setNeisLoading(true);
     try {
+      const [year, month] = targetYm.split('-').map(Number);
+      const lastDay = new Date(year, month, 0).getDate();
+      const fromYmd = `${year}${String(month).padStart(2, '0')}01`;
+      const toYmd = `${year}${String(month).padStart(2, '0')}${String(lastDay).padStart(2, '0')}`;
+
       const schoolRes = await fetch(
         `https://open.neis.go.kr/hub/schoolInfo?Type=json&ATPT_OFCDC_SC_CODE=J10&SCHUL_NM=${encodeURIComponent('시흥가온중학교')}`
       );
@@ -385,7 +394,7 @@ export default function App() {
       if (!row?.SD_SCHUL_CODE) throw new Error('학교 코드를 찾을 수 없음');
 
       const schedRes = await fetch(
-        `https://open.neis.go.kr/hub/SchoolSchedule?Type=json&ATPT_OFCDC_SC_CODE=J10&SD_SCHUL_CODE=${row.SD_SCHUL_CODE}&AA_FROM_YMD=20261201&AA_TO_YMD=20261231`
+        `https://open.neis.go.kr/hub/SchoolSchedule?Type=json&ATPT_OFCDC_SC_CODE=J10&SD_SCHUL_CODE=${row.SD_SCHUL_CODE}&AA_FROM_YMD=${fromYmd}&AA_TO_YMD=${toYmd}`
       );
       if (!schedRes.ok) throw new Error('학사일정 조회 실패');
       const schedData = await schedRes.json();
@@ -404,10 +413,11 @@ export default function App() {
         });
         setNeisEvents(mapped);
         setNeisStatus('live');
-        showToast('시흥가온중학교 12월 학사일정을 실시간으로 불러왔습니다.', 'success');
+        showToast(`시흥가온중학교 ${year}년 ${month}월 학사일정을 불러왔습니다.`, 'success');
       } else {
-        setNeisEvents(INITIAL_NEIS_FALLBACK);
+        setNeisEvents([]);
         setNeisStatus('sample');
+        showToast(`${year}년 ${month}월 등록된 학사일정이 없습니다.`, 'info');
       }
     } catch {
       setNeisEvents(INITIAL_NEIS_FALLBACK);
@@ -415,13 +425,11 @@ export default function App() {
     } finally {
       setNeisLoading(false);
     }
-  }, [showToast]);
+  }, [neisMonth, showToast]);
 
   const handleOpenNeisModal = () => {
     setModalType('neis');
-    if (neisStatus !== 'live') {
-      fetchNeisDecember();
-    }
+    fetchNeisSchedule(neisMonth);
   };
 
   // D-Day Handlers
@@ -837,7 +845,7 @@ export default function App() {
               className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center gap-1 whitespace-nowrap"
             >
               <Calendar className="w-3.5 h-3.5" />
-              NEIS 12월 일정 보기
+              NEIS 학사일정 보기
             </button>
             <button
               type="button"
@@ -1941,7 +1949,7 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <h3 className="text-lg font-bold text-white flex items-center gap-2">
-                      시흥가온중학교 12월 학사일정
+                      시흥가온중학교 학사일정
                       <span
                         className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
                           neisStatus === 'live'
@@ -1949,14 +1957,24 @@ export default function App() {
                             : 'bg-amber-500/20 text-amber-300'
                         }`}
                       >
-                        {neisStatus === 'live' ? 'NEIS Open API 실시간 연동됨' : '기본 목록'}
+                        {neisStatus === 'live' ? 'NEIS Open API 실시간 연동됨' : '기본/안내 목록'}
                       </span>
                     </h3>
                   </div>
                   <div className="flex items-center gap-1.5">
+                    <input
+                      type="month"
+                      value={neisMonth}
+                      style={{ colorScheme: 'dark' }}
+                      onChange={(e) => {
+                        setNeisMonth(e.target.value);
+                        fetchNeisSchedule(e.target.value);
+                      }}
+                      className="bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 text-xs text-white"
+                    />
                     <button
                       type="button"
-                      onClick={fetchNeisDecember}
+                      onClick={() => fetchNeisSchedule(neisMonth)}
                       disabled={neisLoading}
                       className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
                       title="새로고침"
