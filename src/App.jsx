@@ -1,4 +1,7 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import { db, auth, googleProvider } from './firebase';
 import {
   Calendar,
   BookOpen,
@@ -19,7 +22,9 @@ import {
   ChevronRight,
   Users,
   Sparkles,
-  Download
+  Download,
+  Cloud,
+  LogOut
 } from 'lucide-react';
 
 // ==========================================
@@ -131,6 +136,9 @@ const STICKY_COLORS = {
   coral: { bg: 'bg-rose-200', border: 'border-rose-300', text: 'text-rose-950', label: '코랄' }
 };
 
+// Firestore 문서 경로 (단일 사용자 통합 문서)
+const DASHBOARD_DOC_REF = doc(db, 'dashboards', 'main');
+
 // ==========================================
 // HELPER FUNCTIONS
 // ==========================================
@@ -147,13 +155,13 @@ const getDDayText = (dateStr) => {
   return { label: `D+${Math.abs(diffDays)}`, urgent: false, diff: diffDays };
 };
 
-const loadStorage = (key, fallback) => {
-  try {
-    const saved = localStorage.getItem(key);
-    return saved ? JSON.parse(saved) : fallback;
-  } catch {
-    return fallback;
-  }
+const dedupeCalendars = (list) => {
+  const seen = new Set();
+  return (Array.isArray(list) ? list : []).filter((cal) => {
+    if (!cal || !cal.id || seen.has(cal.id)) return false;
+    seen.add(cal.id);
+    return true;
+  });
 };
 
 // ==========================================
@@ -161,33 +169,34 @@ const loadStorage = (key, fallback) => {
 // ==========================================
 
 export default function App() {
+  // Firebase Auth State
+  const [user, setUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
+
+  // Sync Status State
+  const [syncReady, setSyncReady] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('connecting'); // 'connecting' | 'synced' | 'saving' | 'error'
+  const isRemoteUpdateRef = useRef(false);
+
   // D-Day State
-  const [dDays, setDDays] = useState(() => loadStorage('dashboard_ddays', INITIAL_D_DAYS));
+  const [dDays, setDDays] = useState(INITIAL_D_DAYS);
 
   // Sticky Notes State
-  const [stickyNotes, setStickyNotes] = useState(() => loadStorage('dashboard_stickies', INITIAL_STICKY_NOTES));
+  const [stickyNotes, setStickyNotes] = useState(INITIAL_STICKY_NOTES);
 
   // Google Calendars State (deduplicated)
-  const [gCalendars, setGCalendars] = useState(() => {
-    const loaded = loadStorage('dashboard_gcalendars', INITIAL_GCALENDARS);
-    const seen = new Set();
-    return loaded.filter((cal) => {
-      if (!cal || !cal.id || seen.has(cal.id)) return false;
-      seen.add(cal.id);
-      return true;
-    });
-  });
+  const [gCalendars, setGCalendars] = useState(() => dedupeCalendars(INITIAL_GCALENDARS));
 
   // Active Classes (1~15) & Progress State
-  const [activeClasses, setActiveClasses] = useState(() => loadStorage('dashboard_active_classes', ['1반', '2반']));
+  const [activeClasses, setActiveClasses] = useState(['1반', '2반']);
   const [selectedClassTab, setSelectedClassTab] = useState('ALL');
-  const [progressList, setProgressList] = useState(() => loadStorage('dashboard_progress', INITIAL_PROGRESS));
+  const [progressList, setProgressList] = useState(INITIAL_PROGRESS);
   const [historySearch, setHistorySearch] = useState('');
 
   // Counseling State (with PIN security)
-  const [counselingList, setCounselingList] = useState(() => loadStorage('dashboard_counseling', INITIAL_COUNSELING));
+  const [counselingList, setCounselingList] = useState(INITIAL_COUNSELING);
   const [isLocked, setIsLocked] = useState(true);
-  const [pinCode, setPinCode] = useState(() => loadStorage('dashboard_pin', '1234'));
+  const [pinCode, setPinCode] = useState('1234');
   const [pinInput, setPinInput] = useState('');
   const [newPinInput, setNewPinInput] = useState('');
   const [confirmPinInput, setConfirmPinInput] = useState('');
@@ -195,7 +204,7 @@ export default function App() {
   const [counselingSearch, setCounselingSearch] = useState('');
 
   // Tasks State
-  const [tasks, setTasks] = useState(() => loadStorage('dashboard_tasks', INITIAL_TASKS));
+  const [tasks, setTasks] = useState(INITIAL_TASKS);
   const [newTaskText, setNewTaskText] = useState('');
 
   // NEIS Live State
@@ -205,7 +214,6 @@ export default function App() {
 
   // Modal State
   const [modalType, setModalType] = useState(null);
-  // Modals: 'dday' | 'neis' | 'sticky' | 'classManage' | 'progress' | 'progressHistory' | 'counseling' | 'gcal' | 'pin' | 'pinChange'
   const [editingItem, setEditingItem] = useState(null);
 
   // Toast Message (instead of alert)
@@ -234,15 +242,135 @@ export default function App() {
   });
   const [gcalForm, setGcalForm] = useState({ id: '', name: '', color: '#6366f1' });
 
-  // Sync to localStorage
-  useEffect(() => { localStorage.setItem('dashboard_ddays', JSON.stringify(dDays)); }, [dDays]);
-  useEffect(() => { localStorage.setItem('dashboard_stickies', JSON.stringify(stickyNotes)); }, [stickyNotes]);
-  useEffect(() => { localStorage.setItem('dashboard_gcalendars', JSON.stringify(gCalendars)); }, [gCalendars]);
-  useEffect(() => { localStorage.setItem('dashboard_active_classes', JSON.stringify(activeClasses)); }, [activeClasses]);
-  useEffect(() => { localStorage.setItem('dashboard_progress', JSON.stringify(progressList)); }, [progressList]);
-  useEffect(() => { localStorage.setItem('dashboard_counseling', JSON.stringify(counselingList)); }, [counselingList]);
-  useEffect(() => { localStorage.setItem('dashboard_tasks', JSON.stringify(tasks)); }, [tasks]);
-  useEffect(() => { localStorage.setItem('dashboard_pin', JSON.stringify(pinCode)); }, [pinCode]);
+  // ==========================================
+  // FIREBASE AUTHENTICATION
+  // ==========================================
+
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setAuthLoading(false);
+      if (!currentUser) {
+        setSyncReady(false);
+        setSyncStatus('connecting');
+      }
+    });
+    return () => unsubAuth();
+  }, []);
+
+  const handleGoogleLogin = async () => {
+    try {
+      await signInWithPopup(auth, googleProvider);
+      showToast('Google 계정으로 로그인되었습니다.', 'success');
+    } catch (err) {
+      console.error('Google 로그인 실패:', err);
+      showToast('Google 로그인에 실패했습니다. 다시 시도해 주세요.', 'error');
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await signOut(auth);
+      setIsLocked(true);
+      showToast('로그아웃되었습니다.', 'info');
+    } catch (err) {
+      console.error('로그아웃 실패:', err);
+    }
+  };
+
+  // ==========================================
+  // FIREBASE REALTIME SYNC (onSnapshot + setDoc)
+  // ==========================================
+
+  // 1) Subscribe to Firestore document when user is authenticated
+  useEffect(() => {
+    if (!user) return;
+
+    const unsubscribe = onSnapshot(
+      DASHBOARD_DOC_REF,
+      async (snapshot) => {
+        if (snapshot.exists()) {
+          const data = snapshot.data();
+          isRemoteUpdateRef.current = true;
+
+          if (Array.isArray(data.dDays)) setDDays(data.dDays);
+          if (Array.isArray(data.stickyNotes)) setStickyNotes(data.stickyNotes);
+          if (Array.isArray(data.gCalendars)) setGCalendars(dedupeCalendars(data.gCalendars));
+          if (Array.isArray(data.activeClasses)) setActiveClasses(data.activeClasses);
+          if (Array.isArray(data.progressList)) setProgressList(data.progressList);
+          if (Array.isArray(data.counselingList)) setCounselingList(data.counselingList);
+          if (Array.isArray(data.tasks)) setTasks(data.tasks);
+          if (typeof data.pinCode === 'string') setPinCode(data.pinCode);
+
+          setSyncStatus('synced');
+          setSyncReady(true);
+
+          setTimeout(() => {
+            isRemoteUpdateRef.current = false;
+          }, 100);
+        } else {
+          // 문서가 없으면 최초 1회 초기 데이터 업로드
+          try {
+            await setDoc(DASHBOARD_DOC_REF, {
+              dDays: INITIAL_D_DAYS,
+              stickyNotes: INITIAL_STICKY_NOTES,
+              gCalendars: dedupeCalendars(INITIAL_GCALENDARS),
+              activeClasses: ['1반', '2반'],
+              progressList: INITIAL_PROGRESS,
+              counselingList: INITIAL_COUNSELING,
+              tasks: INITIAL_TASKS,
+              pinCode: '1234',
+              updatedAt: new Date().toISOString()
+            });
+            setSyncStatus('synced');
+          } catch (err) {
+            console.error('초기 데이터 업로드 실패:', err);
+            setSyncStatus('error');
+          } finally {
+            setSyncReady(true);
+          }
+        }
+      },
+      (error) => {
+        console.error('Firestore 실시간 구독 오류:', error);
+        setSyncStatus('error');
+        setSyncReady(true);
+        showToast('접근 권한이 없거나 클라우드 동기화에 실패했습니다.', 'error');
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user, showToast]);
+
+  // 2) Save local state changes to Firestore
+  const saveToFirestore = useCallback(async (patch) => {
+    if (!user || !syncReady || isRemoteUpdateRef.current) return;
+    setSyncStatus('saving');
+    try {
+      await setDoc(
+        DASHBOARD_DOC_REF,
+        {
+          ...patch,
+          updatedAt: new Date().toISOString()
+        },
+        { merge: true }
+      );
+      setSyncStatus('synced');
+    } catch (err) {
+      console.error('Firestore 저장 실패:', err);
+      setSyncStatus('error');
+      showToast('클라우드 저장 중 오류가 발생했습니다.', 'error');
+    }
+  }, [user, syncReady, showToast]);
+
+  useEffect(() => { saveToFirestore({ dDays }); }, [dDays, saveToFirestore]);
+  useEffect(() => { saveToFirestore({ stickyNotes }); }, [stickyNotes, saveToFirestore]);
+  useEffect(() => { saveToFirestore({ gCalendars }); }, [gCalendars, saveToFirestore]);
+  useEffect(() => { saveToFirestore({ activeClasses }); }, [activeClasses, saveToFirestore]);
+  useEffect(() => { saveToFirestore({ progressList }); }, [progressList, saveToFirestore]);
+  useEffect(() => { saveToFirestore({ counselingList }); }, [counselingList, saveToFirestore]);
+  useEffect(() => { saveToFirestore({ tasks }); }, [tasks, saveToFirestore]);
+  useEffect(() => { saveToFirestore({ pinCode }); }, [pinCode, saveToFirestore]);
 
   // Fetch NEIS Open API for 시흥가온중학교 (J10)
   const fetchNeisDecember = useCallback(async () => {
@@ -609,6 +737,46 @@ export default function App() {
     setTasks((prev) => prev.filter((t) => t.id !== id));
   };
 
+  // ==========================================
+  // AUTH GATE RENDER
+  // ==========================================
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center text-sm">
+        로그인 상태 확인 중...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 max-w-sm w-full text-center space-y-5 shadow-2xl">
+          <div className="w-12 h-12 rounded-2xl bg-indigo-500/15 text-indigo-400 flex items-center justify-center mx-auto">
+            <Shield className="w-6 h-6" />
+          </div>
+          <div>
+            <h1 className="text-xl font-extrabold bg-gradient-to-r from-indigo-400 via-sky-400 to-emerald-400 bg-clip-text text-transparent">
+              교사용 라이브 대시보드
+            </h1>
+            <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+              학생 상담 메모 및 수업 기록 보호를 위해<br />
+              허용된 Google 계정으로 로그인해 주세요.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleGoogleLogin}
+            className="w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 text-slate-900 font-bold text-sm transition-colors shadow-lg"
+          >
+            Google 계정으로 로그인
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-indigo-500/30">
       {/* Toast Notification */}
@@ -696,7 +864,27 @@ export default function App() {
             시흥가온중학교 수업 진도 · 학생 상담 · 학교 업무용 구글 캘린더 통합 워크스페이스
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div
+            className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 ${
+              syncStatus === 'synced'
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                : syncStatus === 'saving' || syncStatus === 'connecting'
+                ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+            }`}
+          >
+            <Cloud className="w-3.5 h-3.5" />
+            <span>
+              {syncStatus === 'synced'
+                ? '실시간 동기화됨'
+                : syncStatus === 'saving'
+                ? '저장 중...'
+                : syncStatus === 'connecting'
+                ? '연결 중...'
+                : '동기화 오류'}
+            </span>
+          </div>
           <button
             type="button"
             onClick={openAddSticky}
@@ -704,6 +892,15 @@ export default function App() {
           >
             <Plus className="w-4 h-4" />
             포스트잇 추가
+          </button>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-semibold text-xs flex items-center gap-1.5 transition-all"
+            title={user.email}
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            로그아웃
           </button>
         </div>
       </header>
@@ -1358,7 +1555,7 @@ export default function App() {
               </div>
             )}
 
-            {/* Progress History Modal (No 진도율, No 목표 완료일, Optional Subject, 3-line textarea, Calendar picker) */}
+            {/* Progress History Modal */}
             {modalType === 'progress' && (
               <form onSubmit={handleSaveProgress} className="space-y-4">
                 <div className="flex items-center justify-between">
